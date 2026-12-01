@@ -1,0 +1,148 @@
+import json, os, re, subprocess, sys, time, urllib.request, urllib.error, urllib.parse
+
+TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
+API = "https://api.telegram.org/bot" + TOKEN + "/"
+RUN_SECONDS = int(os.environ.get("RUN_SECONDS", str(5 * 3600 + 40 * 60)))
+OWNER_FILE = "owner.json"
+ID_RE = re.compile(r"#id(\d+)")
+
+WELCOME = "أهلاً بك في دعم Gradexia.\nاكتب رسالتك أو اقتراحك هنا وسيصلك الرد في هذه المحادثة."
+NOT_READY = "الدعم غير جاهز بعد. حاول لاحقاً."
+SENT = "وصلت رسالتك. سيصلك الرد هنا."
+OWNER_HINT = "للرد على طالب، اضغط Reply على رسالته."
+UNSUPPORTED = "لم أستطع إرسال هذا النوع من الرسائل. اكتب رسالة نصية."
+
+
+def call(method, **params):
+    data = urllib.parse.urlencode(
+        {k: (json.dumps(v) if isinstance(v, (dict, list)) else v) for k, v in params.items()}
+    ).encode()
+    req = urllib.request.Request(API + method, data=data)
+    try:
+        with urllib.request.urlopen(req, timeout=params.get("timeout", 0) + 30) as r:
+            return json.load(r)
+    except urllib.error.HTTPError as e:
+        try:
+            return json.load(e)
+        except Exception:
+            return {"ok": False, "description": str(e)}
+    except Exception as e:
+        return {"ok": False, "description": str(e)}
+
+
+def load_owner():
+    try:
+        with open(OWNER_FILE) as f:
+            return int(json.load(f)["owner_id"])
+    except Exception:
+        return None
+
+
+def save_owner(owner_id):
+    with open(OWNER_FILE, "w") as f:
+        json.dump({"owner_id": owner_id}, f)
+    try:
+        subprocess.run(["git", "config", "user.name", "support-bot"], check=True)
+        subprocess.run(["git", "config", "user.email", "support-bot@users.noreply.github.com"], check=True)
+        subprocess.run(["git", "add", OWNER_FILE], check=True)
+        subprocess.run(["git", "commit", "-m", "Set support owner"], check=True)
+        subprocess.run(["git", "push"], check=True)
+    except Exception as e:
+        print("could not commit owner file:", e)
+
+
+def who(user, chat_id):
+    name = " ".join(x for x in [user.get("first_name"), user.get("last_name")] if x) or "بدون اسم"
+    if user.get("username"):
+        name += " (@" + user["username"] + ")"
+    return name
+
+
+def handle(msg, state):
+    chat = msg.get("chat", {})
+    if chat.get("type") != "private":
+        return
+    chat_id = chat["id"]
+    user = msg.get("from", {})
+    text = msg.get("text") or ""
+    owner = state["owner"]
+
+    if text.startswith("/start"):
+        payload = text[len("/start"):].strip()
+        if owner is None and not payload:
+            state["owner"] = chat_id
+            save_owner(chat_id)
+            call("sendMessage", chat_id=chat_id,
+                 text="تم تعيينك مالك البوت. رسائل الطلاب ستصلك هنا. للرد اضغط Reply على رسالة الطالب.")
+            return
+        if owner == chat_id:
+            call("sendMessage", chat_id=chat_id, text=OWNER_HINT)
+            return
+        call("sendMessage", chat_id=chat_id, text=WELCOME if owner else NOT_READY)
+        return
+
+    if owner is None:
+        call("sendMessage", chat_id=chat_id, text=NOT_READY)
+        return
+
+    if chat_id == owner:
+        replied = msg.get("reply_to_message")
+        src = ""
+        if replied:
+            src = (replied.get("text") or replied.get("caption") or "")
+        m = ID_RE.search(src)
+        if not m:
+            call("sendMessage", chat_id=chat_id, text=OWNER_HINT)
+            return
+        student = int(m.group(1))
+        if text:
+            r = call("sendMessage", chat_id=student, text="رد الدعم:\n" + text)
+        else:
+            r = call("copyMessage", chat_id=student, from_chat_id=chat_id, message_id=msg["message_id"])
+        call("sendMessage", chat_id=chat_id,
+             text="تم الإرسال." if r.get("ok") else "فشل الإرسال: " + str(r.get("description")),
+             reply_to_message_id=msg["message_id"])
+        return
+
+    header = "رسالة من " + who(user, chat_id) + "\n#id" + str(chat_id)
+    if text:
+        r = call("sendMessage", chat_id=owner, text=header + "\n\n" + text)
+    else:
+        cap = msg.get("caption") or ""
+        r = call("copyMessage", chat_id=owner, from_chat_id=chat_id,
+                 message_id=msg["message_id"], caption=(header + ("\n\n" + cap if cap else ""))[:1024])
+    call("sendMessage", chat_id=chat_id, text=SENT if r.get("ok") else UNSUPPORTED)
+
+
+def main():
+    state = {"owner": load_owner()}
+    end = time.time() + RUN_SECONDS
+    offset = None
+    me = call("getMe")
+    print("bot:", me.get("result", {}).get("username"), "ok:", me.get("ok"))
+    if not me.get("ok"):
+        sys.exit(1)
+    call("deleteWebhook")
+    while time.time() < end:
+        params = {"timeout": 50, "allowed_updates": ["message"]}
+        if offset is not None:
+            params["offset"] = offset
+        r = call("getUpdates", **params)
+        if not r.get("ok"):
+            print("getUpdates error:", r.get("description"))
+            time.sleep(5)
+            continue
+        for u in r["result"]:
+            offset = u["update_id"] + 1
+            if "message" in u:
+                try:
+                    handle(u["message"], state)
+                except Exception as e:
+                    print("handler error:", e)
+    if offset is not None:
+        call("getUpdates", offset=offset, timeout=0)
+    print("done")
+
+
+if __name__ == "__main__":
+    main()
