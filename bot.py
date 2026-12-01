@@ -1,10 +1,10 @@
-import json, os, re, subprocess, sys, time, urllib.request, urllib.error, urllib.parse
+import hashlib, hmac, json, os, re, subprocess, sys, time, urllib.request, urllib.error, urllib.parse
 
 TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 API = "https://api.telegram.org/bot" + TOKEN + "/"
 RUN_SECONDS = int(os.environ.get("RUN_SECONDS", str(5 * 3600 + 40 * 60)))
 OWNER_FILE = "owner.json"
-ID_RE = re.compile(r"#id(\d+)")
+ID_RE = re.compile(r"\A#id(\d+)\n")
 
 WELCOME = "أهلاً بك في دعم Gradexia.\nاكتب رسالتك أو اقتراحك هنا وسيصلك الرد في هذه المحادثة."
 NOT_READY = "الدعم غير جاهز بعد. حاول لاحقاً."
@@ -30,29 +30,75 @@ def call(method, **params):
         return {"ok": False, "description": str(e)}
 
 
-def load_owner():
+def read_cfg():
     try:
         with open(OWNER_FILE) as f:
-            return int(json.load(f)["owner_id"])
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def owner_mask():
+    key = os.environ.get("STATE_KEY", "")
+    if not key:
+        return None
+    return int.from_bytes(hmac.new(key.encode(), b"owner-id-mask", hashlib.sha256).digest()[:8], "big")
+
+
+def load_owner():
+    """Owner id is stored masked with a secret key (STATE_KEY), so the public repo never holds the raw id.
+    Only valid when verified by pairing."""
+    cfg = read_cfg()
+    mask = owner_mask()
+    if mask is None or cfg.get("verified") is not True or "enc" not in cfg:
+        return None
+    try:
+        return int(cfg["enc"], 16) ^ mask
     except Exception:
         return None
 
 
-def save_owner(owner_id):
+def write_cfg(cfg):
     with open(OWNER_FILE, "w") as f:
-        json.dump({"owner_id": owner_id}, f)
+        json.dump(cfg, f)
     try:
         subprocess.run(["git", "config", "user.name", "support-bot"], check=True)
         subprocess.run(["git", "config", "user.email", "support-bot@users.noreply.github.com"], check=True)
         subprocess.run(["git", "add", OWNER_FILE], check=True)
-        subprocess.run(["git", "commit", "-m", "Set support owner"], check=True)
+        subprocess.run(["git", "commit", "-m", "Update owner pairing"], check=True)
+        subprocess.run(["git", "pull", "--rebase", "origin", "main"], check=True)
         subprocess.run(["git", "push"], check=True)
+        return True
     except Exception as e:
         print("could not commit owner file:", e)
+        return False
+
+
+def try_pair(code, chat_id, state):
+    """One-time pairing. The code lives only in the PAIR_CODE Actions secret (never in the repo).
+    Works only while owner.json has no verified owner and an unexpired pending window."""
+    cfg = read_cfg()
+    pend = cfg.get("pending")
+    expected = os.environ.get("PAIR_CODE", "").strip()
+    mask = owner_mask()
+    if cfg.get("verified") is True or not pend or not expected or mask is None:
+        return False
+    if time.time() > pend.get("expires", 0):
+        return False
+    if state["fails"].get(chat_id, 0) >= 5 or sum(state["fails"].values()) >= 50:
+        return False
+    if not hmac.compare_digest(code.strip().upper().encode(), expected.upper().encode()):
+        state["fails"][chat_id] = state["fails"].get(chat_id, 0) + 1
+        return False
+    if not write_cfg({"verified": True, "enc": format(chat_id ^ mask, "x")}):
+        return False
+    state["owner"] = chat_id
+    return True
 
 
 def who(user, chat_id):
     name = " ".join(x for x in [user.get("first_name"), user.get("last_name")] if x) or "بدون اسم"
+    name = " ".join(name.split())[:60]
     if user.get("username"):
         name += " (@" + user["username"] + ")"
     return name
@@ -67,18 +113,17 @@ def handle(msg, state):
     text = msg.get("text") or ""
     owner = state["owner"]
 
-    if text.startswith("/start"):
-        payload = text[len("/start"):].strip()
-        if owner is None and not payload:
-            state["owner"] = chat_id
-            save_owner(chat_id)
+    if text.startswith("/pair"):
+        if chat.get("type") == "private" and try_pair(text[len("/pair"):], chat_id, state):
             call("sendMessage", chat_id=chat_id,
-                 text="تم تعيينك مالك البوت. رسائل الطلاب ستصلك هنا. للرد اضغط Reply على رسالة الطالب.")
-            return
+                 text="تم الربط. رسائل الطلاب ستصلك هنا. للرد اضغط Reply على رسالة الطالب.")
+        return
+
+    if text.startswith("/start"):
         if owner == chat_id:
             call("sendMessage", chat_id=chat_id, text=OWNER_HINT)
-            return
-        call("sendMessage", chat_id=chat_id, text=WELCOME if owner else NOT_READY)
+        else:
+            call("sendMessage", chat_id=chat_id, text=WELCOME if owner else NOT_READY)
         return
 
     if owner is None:
@@ -104,7 +149,7 @@ def handle(msg, state):
              reply_to_message_id=msg["message_id"])
         return
 
-    header = "رسالة من " + who(user, chat_id) + "\n#id" + str(chat_id)
+    header = "#id" + str(chat_id) + "\nرسالة من " + who(user, chat_id)
     if text:
         r = call("sendMessage", chat_id=owner, text=header + "\n\n" + text)
     else:
@@ -115,7 +160,7 @@ def handle(msg, state):
 
 
 def main():
-    state = {"owner": load_owner()}
+    state = {"owner": load_owner(), "fails": {}}
     end = time.time() + RUN_SECONDS
     offset = None
     me = call("getMe")

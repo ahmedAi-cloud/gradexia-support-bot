@@ -20,4 +20,6 @@ jobs:
       - name: Run bot
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          STATE_KEY: ${{ secrets.STATE_KEY }}
+          PAIR_CODE: ${{ secrets.PAIR_CODE }}
         run: python bot.py
