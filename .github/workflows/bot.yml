@@ -5,6 +5,7 @@ on:
   workflow_dispatch:
 permissions:
   contents: write
+  actions: write
 concurrency:
   group: support-bot
   cancel-in-progress: false
@@ -25,3 +26,10 @@ jobs:
           STATE_KEY: ${{ secrets.STATE_KEY }}
           PAIR_CODE: ${{ secrets.PAIR_CODE_V3 }}
         run: python bot.py
+      - name: Start the next run
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sleep 45
+          gh workflow run bot.yml --repo "$GITHUB_REPOSITORY" --ref main
