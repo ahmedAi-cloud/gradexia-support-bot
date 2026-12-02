@@ -4,6 +4,7 @@ TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 API = "https://api.telegram.org/bot" + TOKEN + "/"
 RUN_SECONDS = int(os.environ.get("RUN_SECONDS", str(5 * 3600 + 40 * 60)))
 OWNER_FILE = "owner.json"
+OWNER_BACKUP = "owner.verified.json"  # only ever written by a successful pairing; never overwritten by a new pairing window
 ID_RE = re.compile(r"\A#id(\d+)\n")
 
 WELCOME = "أهلاً بك في دعم Gradexia.\nاكتب رسالتك أو اقتراحك هنا وسيصلك الرد في هذه المحادثة."
@@ -45,26 +46,70 @@ def owner_mask():
     return int.from_bytes(hmac.new(key.encode(), b"owner-id-mask", hashlib.sha256).digest()[:8], "big")
 
 
-def load_owner():
-    """Owner id is stored masked with a secret key (STATE_KEY), so the public repo never holds the raw id.
-    Only valid when verified by pairing."""
-    cfg = read_cfg()
-    mask = owner_mask()
-    if mask is None or cfg.get("verified") is not True or "enc" not in cfg:
-        return None
+def read_file_cfg(path):
     try:
-        return int(cfg["enc"], 16) ^ mask
+        with open(path) as f:
+            return json.load(f)
     except Exception:
+        return {}
+
+
+def read_remote_cfg(path):
+    """Latest committed copy on origin/main, so a run that checked out an older commit still sees the binding."""
+    try:
+        out = subprocess.run(["git", "show", "origin/main:" + path], capture_output=True, text=True, timeout=30)
+        return json.loads(out.stdout) if out.returncode == 0 else {}
+    except Exception:
+        return {}
+
+
+def load_owner(remote=False):
+    """Owner id is stored masked with a secret key (STATE_KEY), so the public repo never holds the raw id.
+    Only valid when verified by pairing. Looks in owner.json and in owner.verified.json (a copy that a new
+    pairing window cannot overwrite), in the working tree and optionally on origin/main."""
+    mask = owner_mask()
+    if mask is None:
         return None
+    cfgs = [read_cfg(), read_file_cfg(OWNER_BACKUP)]
+    if remote:
+        cfgs += [read_remote_cfg(OWNER_FILE), read_remote_cfg(OWNER_BACKUP)]
+    for cfg in cfgs:
+        if cfg.get("verified") is True and "enc" in cfg:
+            try:
+                return int(cfg["enc"], 16) ^ mask
+            except Exception:
+                continue
+    return None
+
+
+def refresh_owner(state):
+    """Self-heal: if this run has no owner, fetch origin/main and look again (at most every 20 s)."""
+    now = time.time()
+    if now - state.get("last_refresh", 0) < 20:
+        return
+    state["last_refresh"] = now
+    try:
+        subprocess.run(["git", "fetch", "--quiet", "origin", "main"], timeout=60)
+    except Exception as e:
+        print("fetch failed:", e)
+    found = load_owner(remote=True)
+    if found is not None:
+        state["owner"] = found
+        print("owner binding restored from repo")
 
 
 def write_cfg(cfg):
     with open(OWNER_FILE, "w") as f:
         json.dump(cfg, f)
+    files = [OWNER_FILE]
+    if cfg.get("verified") is True:
+        with open(OWNER_BACKUP, "w") as f:
+            json.dump(cfg, f)
+        files.append(OWNER_BACKUP)
     try:
         subprocess.run(["git", "config", "user.name", "support-bot"], check=True)
         subprocess.run(["git", "config", "user.email", "support-bot@users.noreply.github.com"], check=True)
-        subprocess.run(["git", "add", OWNER_FILE], check=True)
+        subprocess.run(["git", "add"] + files, check=True)
         subprocess.run(["git", "commit", "-m", "Update owner pairing"], check=True)
         subprocess.run(["git", "pull", "--rebase", "origin", "main"], check=True)
         subprocess.run(["git", "push"], check=True)
@@ -78,6 +123,8 @@ def try_pair(code, chat_id, state):
     """One-time pairing. The code lives only in the PAIR_CODE Actions secret (never in the repo).
     Works only while owner.json has no verified owner and an unexpired pending window."""
     cfg = read_cfg()
+    if load_owner(remote=True) is not None:
+        return False
     pend = cfg.get("pending")
     expected = os.environ.get("PAIR_CODE", "").strip()
     mask = owner_mask()
@@ -111,6 +158,8 @@ def handle(msg, state):
     chat_id = chat["id"]
     user = msg.get("from", {})
     text = msg.get("text") or ""
+    if state["owner"] is None:
+        refresh_owner(state)
     owner = state["owner"]
 
     if text.startswith("/pair"):
